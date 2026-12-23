@@ -1,61 +1,76 @@
-from passlib.context import CryptContext
-from datetime import datetime, timedelta
-from typing import Optional
+"""Mots de passe (bcrypt) et jetons d'accès (JWT)."""
+
+from datetime import UTC, datetime, timedelta
+from typing import Annotated
+
+import bcrypt
+import jwt
 from fastapi import Depends, HTTPException, status
 from fastapi.security import OAuth2PasswordBearer
-import jwt
-from database import get_db
-from models import TokenData, User
-import os
 
-SECRET_KEY = os.getenv("SECRET_KEY", "secret-key")
+from config import get_settings
+from database import db_cursor
+from models import User
+
 ALGORITHM = "HS256"
-ACCESS_TOKEN_EXPIRE_MINUTES = 30
-
-pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/login")
 
-def verify_password(plain_password, hashed_password):
-    return pwd_context.verify(plain_password, hashed_password)
+# Comparé quand l'e-mail est inconnu, pour que le temps de réponse ne révèle rien.
+_DUMMY_HASH = bcrypt.hashpw(b"unused", bcrypt.gensalt()).decode()
 
-def get_password_hash(password):
-    return pwd_context.hash(password)
 
-def create_access_token(data: dict, expires_delta: Optional[timedelta] = None):
-    to_encode = data.copy()
-    expire = datetime.utcnow() + (expires_delta or timedelta(minutes=15))
-    to_encode.update({"exp": expire})
-    encoded_jwt = jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
-    return encoded_jwt
+def hash_password(password: str) -> str:
+    return bcrypt.hashpw(password.encode(), bcrypt.gensalt()).decode()
 
-async def get_current_user(token: str = Depends(oauth2_scheme)):
-    credentials_exception = HTTPException(
-        status_code=status.HTTP_401_UNAUTHORIZED,
-        detail="Could not validate credentials",
-        headers={"WWW-Authenticate": "Bearer"},
+
+def verify_password(password: str, hashed: str | None) -> bool:
+    encoded = password.encode()
+    if len(encoded) > 72:
+        return False
+    matches = bcrypt.checkpw(encoded, (hashed or _DUMMY_HASH).encode())
+    return matches and hashed is not None
+
+
+def create_access_token(email: str) -> str:
+    settings = get_settings()
+    expires = datetime.now(UTC) + timedelta(minutes=settings.access_token_expire_minutes)
+    return jwt.encode(
+        {"sub": email, "exp": expires},
+        settings.secret_key.get_secret_value(),
+        algorithm=ALGORITHM,
     )
+
+
+def user_from_token(token: str) -> User | None:
     try:
-        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
-        email: str = payload.get("sub")
-        if email is None:
-            raise credentials_exception
-        token_data = TokenData(email=email)
+        payload = jwt.decode(
+            token,
+            get_settings().secret_key.get_secret_value(),
+            algorithms=[ALGORITHM],
+            options={"require": ["exp", "sub"]},
+        )
     except jwt.PyJWTError:
-        raise credentials_exception
+        return None
+    with db_cursor() as cursor:
+        cursor.execute(
+            "SELECT email, name, disabled FROM users WHERE email = %s", (payload["sub"],)
+        )
+        row = cursor.fetchone()
+    if row is None or row["disabled"]:
+        return None
+    return User(email=row["email"], name=row["name"])
 
-    db = get_db()
-    cursor = db.cursor(dictionary=True)
-    cursor.execute("SELECT * FROM users WHERE email = %s", (token_data.email,))
-    user = cursor.fetchone()
-    cursor.close()
-    db.close()
 
+def get_current_user(token: Annotated[str, Depends(oauth2_scheme)]) -> User:
+    user = user_from_token(token)
     if user is None:
-        raise credentials_exception
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Session invalide ou expirée",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
     return user
 
-async def get_current_active_user(current_user: dict = Depends(get_current_user)):
-    if current_user["disabled"]:
-        raise HTTPException(status_code=400, detail="Inactive user")
-    return User(**current_user)
+
+CurrentUser = Annotated[User, Depends(get_current_user)]
