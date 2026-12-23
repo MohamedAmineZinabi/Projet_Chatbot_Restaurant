@@ -5,7 +5,7 @@ import { Button } from "../components/ui/button";
 import { Input } from "../components/ui/input";
 import { Label } from "../components/ui/label";
 import { Card, CardContent, CardHeader } from "../components/ui/card";
-import { API_URL } from '../config';
+import { api, errorMessage, setToken } from '../lib/api';
 
 interface LoginProps {
   setIsAuthenticated: (value: boolean) => void;
@@ -20,29 +20,17 @@ const Login: React.FC<LoginProps> = ({ setIsAuthenticated }) => {
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
 
+    setError('');
     try {
-      const formData = new URLSearchParams();
-      formData.append('username', email); // OAuth2PasswordRequestForm attend "username"
-      formData.append('password', password);
-
-      const response = await fetch(`${API_URL}/login`, {
+      const { access_token } = await api<{ access_token: string }>('/login', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/x-www-form-urlencoded', // CORRECT
-        },
-        body: formData.toString(), // CORRECT
+        body: new URLSearchParams({ username: email, password }), // OAuth2 attend "username"
       });
-
-      if (response.ok) {
-        const data = await response.json();
-        localStorage.setItem('access_token', data.access_token); // Stocke le token sous la bonne clé
-        setIsAuthenticated(true);
-        navigate('/dashboard');
-      } else {
-        setError('Identifiants incorrects');
-      }
+      setToken(access_token);
+      setIsAuthenticated(true);
+      navigate('/dashboard');
     } catch (err) {
-      setError('Une erreur est survenue');
+      setError(errorMessage(err));
     }
   };
 

@@ -1,83 +1,84 @@
+name: chatrestaurant
 
 services:
-  # Base de données MySQL
   mysql:
-    image: mysql:8.0
-    container_name: chatrestaurant_mysql
+    image: mysql:8.4
     restart: unless-stopped
     environment:
-      MYSQL_ROOT_PASSWORD: rootpassword
-      MYSQL_DATABASE: ChatRestaurant
-      MYSQL_USER: chatuser
-      MYSQL_PASSWORD: chatpassword
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?à définir dans .env}
+      MYSQL_DATABASE: ${DB_NAME:-ChatRestaurant}
+      MYSQL_USER: ${DB_USER:-chatuser}
+      MYSQL_PASSWORD: ${DB_PASSWORD:?à définir dans .env}
     ports:
-      - "3306:3306"
+      - "127.0.0.1:${DB_PORT:-3307}:3306"
     volumes:
       - mysql_data:/var/lib/mysql
-      - ./init.sql:/docker-entrypoint-initdb.d/init.sql
-    networks:
-      - chatrestaurant_network
+    healthcheck:
+      # Via TCP : le serveur temporaire d'initialisation n'écoute que sur le socket.
+      test: ["CMD-SHELL", "MYSQL_PWD=$$MYSQL_PASSWORD mysqladmin ping -h 127.0.0.1 -u $$MYSQL_USER --silent"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
 
-  # Backend FastAPI
   backend:
     build:
       context: ./backend
-      dockerfile: Dockerfile
-    container_name: chatrestaurant_backend
+      target: runtime
     restart: unless-stopped
-    environment:
-      - DB_HOST=mysql
-      - DB_USER=chatuser
-      - DB_PASSWORD=chatpassword
-      - DB_NAME=ChatRestaurant
-      - SECRET_KEY=your-secret-key-here-change-in-production
-      - ALGORITHM=HS256
-      - ACCESS_TOKEN_EXPIRE_MINUTES=30
+    # Le schéma est créé ou migré par le backend au démarrage.
+    environment: &backend-env
+      GROQ_API_KEY: ${GROQ_API_KEY:?à définir dans .env}
+      GROQ_MODEL: ${GROQ_MODEL:-openai/gpt-oss-120b}
+      GROQ_FALLBACK_MODEL: ${GROQ_FALLBACK_MODEL-openai/gpt-oss-20b}
+      GROQ_TRANSCRIPTION_MODEL: ${GROQ_TRANSCRIPTION_MODEL:-whisper-large-v3-turbo}
+      SECRET_KEY: ${SECRET_KEY:?à définir dans .env}
+      DB_HOST: mysql
+      DB_PORT: "3306"
+      DB_USER: ${DB_USER:-chatuser}
+      DB_PASSWORD: ${DB_PASSWORD}
+      DB_NAME: ${DB_NAME:-ChatRestaurant}
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173}
+      ENABLE_DOCS: ${ENABLE_DOCS:-false}
+      SESSION_TTL_HOURS: ${SESSION_TTL_HOURS:-72}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
     ports:
-      - "8000:8000"
+      - "127.0.0.1:${BACKEND_PORT:-8010}:8000"
     depends_on:
-      - mysql
-    networks:
-      - chatrestaurant_network
-    volumes:
-      - ./backend:/app
+      mysql:
+        condition: service_healthy
 
   frontend:
-    build:
-      context: ./frontend
-      dockerfile: Dockerfile
-    container_name: chatrestaurant_frontend
-    ports:
-      - "5173:5173"
-    volumes:
-      - ./frontend:/app
-      - /app/node_modules  # éviter de monter node_modules de l’hôte
-    networks:
-      - chatrestaurant_network
-    environment:
-      - NODE_ENV=development
-
-
-  # phpMyAdmin
-  phpmyadmin:
-    image: phpmyadmin/phpmyadmin
-    container_name: chatrestaurant_phpmyadmin
+    build: ./frontend
     restart: unless-stopped
+    ports:
+      - "127.0.0.1:${FRONTEND_PORT:-5173}:8080"
+    depends_on:
+      backend:
+        condition: service_healthy
+
+  # docker compose --profile test run --rm --build tests
+  tests:
+    profiles: [test]
+    build:
+      context: ./backend
+      target: test
+    environment:
+      <<: *backend-env
+      RUN_LIVE_TESTS: ${RUN_LIVE_TESTS:-0}
+    depends_on:
+      mysql:
+        condition: service_healthy
+
+  # docker compose --profile tools up -d phpmyadmin
+  phpmyadmin:
+    profiles: [tools]
+    image: phpmyadmin:5
     environment:
       PMA_HOST: mysql
-      PMA_PORT: 3306
-      PMA_USER: chatuser
-      PMA_PASSWORD: chatpassword
     ports:
-      - "8080:80"
+      - "127.0.0.1:8081:80"
     depends_on:
       - mysql
-    networks:
-      - chatrestaurant_network
 
 volumes:
   mysql_data:
-
-networks:
-  chatrestaurant_network:
-    driver: bridge

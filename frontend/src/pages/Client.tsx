@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useRef, useCallback } from "react";
 import { Button } from "../components/ui/button";
 import { Input } from "../components/ui/input";
 import { Card } from "../components/ui/card";
@@ -19,8 +19,18 @@ import {
   Volume2,
 } from "lucide-react";
 import { Link } from "react-router-dom";
-// No Capacitor plugin imports for microphone permissions needed here.
-// Relying solely on navigator.mediaDevices.getUserMedia and AndroidManifest.xml
+import {
+  api,
+  errorMessage,
+  getSessionId,
+  setSessionId,
+  type ChatDto,
+  type ConversationDto,
+  type MessageDto,
+} from "../lib/api";
+import { textDirection } from "../lib/utils";
+
+const MAX_MESSAGE_LENGTH = 1000; // même limite que le backend
 
 interface Message {
   id: number;
@@ -30,315 +40,201 @@ interface Message {
 }
 
 interface Conversation {
-  id: number;
+  id: string;
   title: string;
   lastMessage: string;
   timestamp: Date;
   status?: string;
 }
 
+const toConversation = (c: ConversationDto): Conversation => ({
+  id: c.session_id,
+  title: c.title || "Nouvelle commande",
+  lastMessage: c.last_message || "",
+  timestamp: new Date(c.created_at),
+  status: c.status,
+});
+
+const toMessage = (m: MessageDto): Message => ({
+  id: m.id,
+  text: m.text,
+  isUser: m.is_user,
+  timestamp: new Date(m.timestamp),
+});
+
+const microphoneError = (error: unknown) => {
+  switch (error instanceof DOMException ? error.name : "") {
+    case "NotAllowedError":
+      return "Permission microphone refusée. Activez-la dans les paramètres de votre appareil.";
+    case "NotFoundError":
+      return "Aucun microphone trouvé sur cet appareil.";
+    case "NotReadableError":
+    case "AbortError":
+      return "Le microphone est peut-être déjà utilisé par une autre application.";
+    case "SecurityError":
+      return "L'accès au microphone nécessite une connexion sécurisée.";
+    default:
+      return "Impossible d'accéder au microphone.";
+  }
+};
+
 const Client = () => {
   const [conversations, setConversations] = useState<Conversation[]>([]);
-  const [currentConvId, setCurrentConvId] = useState<number | null>(null);
+  const [currentConvId, setCurrentConvId] = useState<string | null>(null);
   const [messages, setMessages] = useState<Message[]>([]);
   const [inputMessage, setInputMessage] = useState("");
+  const [isSending, setIsSending] = useState(false);
+  const [error, setError] = useState("");
   const [isRecording, setIsRecording] = useState(false);
-  const [mediaRecorder, setMediaRecorder] = useState<MediaRecorder | null>(null);
-  const [isSidebarOpen, setIsSidebarOpen] = useState(true);
+  // Sur mobile, la barre latérale masquerait le chat.
+  const [isSidebarOpen, setIsSidebarOpen] = useState(() => window.innerWidth >= 768);
   const [isHelpOpen, setIsHelpOpen] = useState(false);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
+  const recorderRef = useRef<MediaRecorder | null>(null);
+  // Conversation affichée : permet d'ignorer les réponses arrivées après un changement.
+  const activeConvRef = useRef<string | null>(null);
 
-  const token = localStorage.getItem("access_token");
+  const refreshConversations = useCallback(async () => {
+    const convs = (await api<ConversationDto[]>("/conversations")).map(toConversation);
+    setConversations(convs);
+    return convs;
+  }, []);
 
-  const authHeaders = {
-    "Content-Type": "application/json",
-    Authorization: token ? `Bearer ${token}` : "",
-  };
-
-  useEffect(() => {
-    if (token) fetchConversations();
-  }, [token]);
-
-  useEffect(() => {
-    if (chatEndRef.current) {
-      chatEndRef.current.scrollIntoView({ behavior: "smooth" });
-    }
-  }, [messages]);
-
-  const fetchConversations = async () => {
-    try {
-      const res = await fetch("http://localhost:8000/api/conversations", {
-        headers: authHeaders,
-      });
-      const data = await res.json();
-      const convs: Conversation[] = data.map((c: any) => ({
-        id: c.id,
-        title: c.title || "Nouvelle commande",
-        lastMessage: c.last_message || "",
-        timestamp: new Date(c.created_at),
-        status: c.status,
-      }));
-      setConversations(convs);
-      if (convs.length > 0 && currentConvId === null) {
-        handleSelectConversation(convs[0].id);
-      }
-    } catch (error) {
-      console.error("Erreur chargement conversations", error);
-    }
-  };
-
-  const fetchMessages = async (convId: number) => {
-    try {
-      const res = await fetch(`http://localhost:8000/api/messages/${convId}`, {
-        headers: authHeaders,
-      });
-      const data = await res.json();
-      const msgs: Message[] = data.map((m: any) => ({
-        id: m.id,
-        text: m.text,
-        isUser: m.is_user === 1 || m.is_user === true,
-        timestamp: new Date(m.timestamp),
-      }));
-      setMessages(msgs);
-    } catch (error) {
-      console.error("Erreur chargement messages", error);
-    }
-  };
-
-  const handleSelectConversation = (convId: number) => {
+  const openConversation = useCallback(async (convId: string) => {
+    activeConvRef.current = convId;
+    setSessionId(convId);
     setCurrentConvId(convId);
-    fetchMessages(convId);
+    setMessages([]);
     setInputMessage("");
+    setError("");
+    try {
+      const msgs = await api<MessageDto[]>(`/messages/${convId}`);
+      if (activeConvRef.current === convId) setMessages(msgs.map(toMessage));
+    } catch (err) {
+      if (activeConvRef.current === convId) setError(errorMessage(err));
+    }
+  }, []);
+
+  useEffect(() => {
+    refreshConversations()
+      .then((convs) => {
+        if (convs.length === 0 || activeConvRef.current !== null) return;
+        const saved = convs.find((c) => c.id === getSessionId());
+        openConversation((saved ?? convs[0]).id);
+      })
+      .catch((err) => setError(errorMessage(err)));
+  }, [refreshConversations, openConversation]);
+
+  useEffect(() => {
+    chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [messages, isSending]);
+
+  // Libère le microphone si l'on quitte la page pendant un enregistrement.
+  useEffect(
+    () => () => {
+      const recorder = recorderRef.current;
+      if (recorder) {
+        recorder.onstop = null;
+        recorder.stream.getTracks().forEach((track) => track.stop());
+      }
+    },
+    [],
+  );
+
+  const handleSelectConversation = (convId: string) => {
+    openConversation(convId);
   };
 
   const handleNewConversation = async () => {
     try {
-      const res = await fetch("http://localhost:8000/api/conversations", {
+      const conv = await api<ConversationDto>("/conversations", {
         method: "POST",
-        headers: authHeaders,
-        body: JSON.stringify({ title: "Nouvelle commande" }),
+        body: { title: "Nouvelle commande" },
       });
-      const data = await res.json();
-      const newConv: Conversation = {
-        id: data.id,
-        title: data.title,
-        lastMessage: "",
-        timestamp: new Date(),
-      };
-      setConversations((prev) => [newConv, ...prev]);
-      setCurrentConvId(data.id);
-      setMessages([
-        {
-          id: 1,
-          text: "Bonjour ! Je suis l'assistant SnackZinabi. Comment puis-je vous aider à composer votre commande aujourd'hui ?",
-          isUser: false,
-          timestamp: new Date(),
-        },
-      ]);
-    } catch (error) {
-      console.error("Erreur création conversation", error);
+      setConversations((prev) => [toConversation(conv), ...prev]);
+      await openConversation(conv.session_id);
+    } catch (err) {
+      setError(errorMessage(err));
     }
   };
 
   const handleSendMessage = async () => {
-    if (!inputMessage.trim() || currentConvId === null) return;
+    const text = inputMessage.trim();
+    const convId = currentConvId;
+    if (!text || convId === null || isSending || isInputDisabled) return;
 
-    const newMessage: Message = {
-      id: messages.length + 1,
-      text: inputMessage,
-      isUser: true,
-      timestamp: new Date(),
-    };
-
-    const updatedMessages = [...messages, newMessage];
-    setMessages(updatedMessages);
+    const pending: Message = { id: -Date.now(), text, isUser: true, timestamp: new Date() };
+    setMessages((prev) => [...prev, pending]);
     setInputMessage("");
+    setError("");
+    setIsSending(true);
 
     try {
-      const res = await fetch("http://localhost:8000/api/chat-rag", {
+      const { response } = await api<ChatDto>("/chat-rag", {
         method: "POST",
-        headers: authHeaders,
-        body: JSON.stringify({
-          message: newMessage.text,
-          conversation_id: currentConvId,
-        }),
+        body: { message: text, session_id: convId },
       });
-
-      const data = await res.json();
-      const botMessage: Message = {
-        id: newMessage.id + 1,
-        text: data.response || "Désolé, une erreur est survenue.",
-        isUser: false,
-        timestamp: new Date(),
-      };
-
-      setMessages((prev) => [...prev, botMessage]);
-
-      // Appel de confirmer-commande après chaque message
-      const confirmRes = await fetch("http://localhost:8000/api/confirmer-commande", {
-        method: "POST",
-        headers: authHeaders,
-        body: JSON.stringify({
-          message: newMessage.text,
-          conversation_id: currentConvId,
-        }),
-      });
-
-      const confirmData = await confirmRes.json();
-
-      if (
-        confirmData.response?.toLowerCase().includes("commande enregistrée") ||
-        confirmData.response?.toLowerCase().includes("commande confirmée")
-      ) {
-        setConversations((prev) =>
-          prev.map((conv) =>
-            conv.id === currentConvId ? { ...conv, status: "terminee" } : conv
-          )
-        );
-        console.log("Statut conversation mis à jour localement", currentConvId);
-        fetchConversations();
+      if (activeConvRef.current === convId) {
+        setMessages((prev) => [
+          ...prev,
+          { id: pending.id - 1, text: response, isUser: false, timestamp: new Date() },
+        ]);
       }
-
-      if (
-        confirmData.response?.toLowerCase().includes("commande enregistrée") ||
-        confirmData.response?.toLowerCase().includes("commande confirmée")
-      ) {
-        const confirmMessage: Message = {
-          id: botMessage.id + 1,
-          text: confirmData.response,
-          isUser: false,
-          timestamp: new Date(),
-        };
-        setMessages((prev) => [...prev, confirmMessage]);
+      // Titre, dernier message et statut viennent du serveur.
+      refreshConversations().catch(() => undefined);
+    } catch (err) {
+      // Rien n'a été enregistré : on rend le texte à l'utilisateur pour qu'il réessaie.
+      if (activeConvRef.current === convId) {
+        setMessages((prev) => prev.filter((m) => m.id !== pending.id));
+        setInputMessage(text);
+        setError(errorMessage(err));
       }
-
-      // mise à jour sidebar
-      setConversations((prev) => {
-        const others = prev.filter((c) => c.id !== currentConvId);
-        const updatedConv = {
-          id: currentConvId,
-          title: updatedMessages[1]?.text.slice(0, 25) || "Nouvelle commande",
-          lastMessage: botMessage.text,
-          timestamp: new Date(),
-        };
-        return [updatedConv, ...others];
-      });
-    } catch (error) {
-      console.error("Erreur envoi message", error);
-      setMessages((prev) => [
-        ...prev,
-        {
-          id: newMessage.id + 1,
-          text: "Erreur de connexion avec le serveur.",
-          isUser: false,
-          timestamp: new Date(),
-        },
-      ]);
-    }
-  };
-
-  // Corrected and enhanced Function for Microphone Permission
-  const checkAndRequestMicPermission = async (): Promise<boolean> => {
-    try {
-      // 1. Basic check for MediaDevices API support
-      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-        console.warn("MediaDevices API or getUserMedia is not supported in this environment.");
-        alert("Votre appareil/navigateur ne supporte pas l'accès au microphone.");
-        return false;
-      }
-
-      // 2. Attempt to get a stream. This is the primary way to trigger permission prompt (if not granted)
-      // and test if access is truly possible.
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-
-      // 3. If stream is successfully obtained, permission is granted and active.
-      // Immediately stop all tracks to release microphone resources.
-      stream.getTracks().forEach(track => track.stop());
-      console.log("Microphone access granted via getUserMedia.");
-      return true;
-
-    } catch (error: any) {
-      // 4. Handle errors from getUserMedia
-      console.error("Erreur lors de la demande d'accès au microphone (getUserMedia):", error);
-      // *** IMPORTANT: Log the full error object for detailed debugging ***
-      console.error("Détails de l'erreur getUserMedia:", JSON.stringify(error, Object.getOwnPropertyNames(error)));
-
-      if (error.name === "NotAllowedError" || error.name === "PermissionDeniedError") {
-        // This is the specific error when permission is denied or blocked.
-        // The screenshot shows it's already "AUTORISÉ", so this indicates a deeper WebView issue.
-        alert("Permission microphone refusée. Veuillez l'activer manuellement dans les paramètres de votre appareil.");
-      } else if (error.name === "NotFoundError" || error.name === "DevicesNotFoundError") {
-        // No microphone hardware detected.
-        alert("Aucun microphone trouvé sur cet appareil.");
-      } else if (error.name === "AbortError") {
-        // User aborted, or some other internal error (e.g., device already in use by another app).
-        alert("Accès au microphone interrompu ou impossible. Il est peut-être déjà utilisé par une autre application.");
-      } else if (error.name === "SecurityError") {
-        // getUserMedia called from an insecure context (e.g., http instead of https for web, or unusual Capacitor config)
-        alert("Problème de sécurité: L'accès au microphone doit se faire via une connexion sécurisée.");
-      }
-      else {
-        // General or unknown error.
-        alert(`Impossible d'accéder au microphone: ${error.message || "Erreur inconnue."}`);
-      }
-      return false;
+    } finally {
+      setIsSending(false);
     }
   };
 
   const toggleRecording = async () => {
-    if (isRecording && mediaRecorder) {
-      mediaRecorder.stop();
+    if (isRecording) {
+      recorderRef.current?.stop();
       setIsRecording(false);
-    } else {
-      const hasPermission = await checkAndRequestMicPermission();
-      if (!hasPermission) {
-        // The alert message is already handled inside checkAndRequestMicPermission.
-        return;
-      }
+      return;
+    }
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setError("Votre appareil ou navigateur ne permet pas l'accès au microphone.");
+      return;
+    }
+    setError("");
 
-      try {
-        // Only proceed if permission was successfully obtained
-        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-        const recorder = new MediaRecorder(stream);
-        let chunks: Blob[] = [];
-
-        recorder.ondataavailable = (e) => chunks.push(e.data);
-
-        recorder.onstop = async () => {
-          const audioBlob = new Blob(chunks, { type: "audio/webm" });
-          const formData = new FormData();
-          formData.append("file", audioBlob, "recording.webm");
-
-          // Stop the stream tracks after recording is done to release resources
-          stream.getTracks().forEach(track => track.stop());
-
-          try {
-            const res = await fetch("http://localhost:8000/api/transcribe", {
-              method: "POST",
-              body: formData,
-            });
-            const data = await res.json();
-            if (data.text) setInputMessage(data.text);
-          } catch (err) {
-            console.error("Erreur transcription :", err);
-            alert("Erreur lors de la transcription audio. Veuillez réessayer.");
-          }
-        };
-
-        recorder.start();
-        setMediaRecorder(recorder);
-        setIsRecording(true);
-      } catch (err: any) {
-        // This catch block will specifically handle errors during the *actual recording start*
-        // after checkAndRequestMicPermission has seemingly passed.
-        alert(`Erreur d'accès au microphone lors de l'enregistrement: ${err.message || err}.`);
-        console.error("Erreur micro lors du démarrage de l'enregistrement :", err);
-      }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const recorder = new MediaRecorder(stream);
+      const chunks: Blob[] = [];
+      recorder.ondataavailable = (e) => chunks.push(e.data);
+      recorder.onstop = async () => {
+        stream.getTracks().forEach((track) => track.stop());
+        const formData = new FormData();
+        formData.append("file", new Blob(chunks, { type: recorder.mimeType || "audio/webm" }), "audio");
+        try {
+          const { text } = await api<{ text: string }>("/transcribe", {
+            method: "POST",
+            body: formData,
+          });
+          if (text) setInputMessage(text);
+        } catch (err) {
+          setError(errorMessage(err));
+        }
+      };
+      recorder.start();
+      recorderRef.current = recorder;
+      setIsRecording(true);
+    } catch (err) {
+      setError(microphoneError(err));
     }
   };
 
-  const handleKeyPress = (e: React.KeyboardEvent) => {
-    if (e.key === "Enter") handleSendMessage();
+  const handleKeyDown = (e: React.KeyboardEvent) => {
+    if (e.key === "Enter" && !e.nativeEvent.isComposing) handleSendMessage();
   };
 
   const formatTime = (date: Date) => {
@@ -356,6 +252,7 @@ const Client = () => {
 
   const currentConversation = conversations.find((c) => c.id === currentConvId);
   const isCommandeConfirmee = currentConversation?.status === "terminee";
+  const isInputDisabled = currentConvId === null || isCommandeConfirmee;
 
   return (
     <div className="h-screen bg-background flex">
@@ -388,7 +285,9 @@ const Client = () => {
                   <div className="flex items-start gap-3 w-full">
                     <MessageCircle className="w-4 h-4 mt-1 text-muted-foreground" />
                     <div className="flex-1 text-left overflow-hidden">
-                      <div className="font-medium text-sm truncate">{conv.title}</div>
+                      <div dir={textDirection(conv.title)} className="font-medium text-sm truncate">
+                        {conv.title}
+                      </div>
                       <div className="text-xs text-muted-foreground truncate mt-1">
                         {conv.lastMessage}
                       </div>
@@ -403,7 +302,7 @@ const Client = () => {
           </div>
         </ScrollArea>
         <div className="p-4 border-t border-border">
-          <Link to="/mode-selection" className="text-sm text-muted-foreground hover:text-snack-orange">
+          <Link to="/dashboard" className="text-sm text-muted-foreground hover:text-snack-orange">
             ← Changer de mode
           </Link>
         </div>
@@ -457,7 +356,14 @@ const Client = () => {
                       message.isUser ? "bg-snack-red text-white" : "bg-muted text-foreground"
                     }`}
                   >
-                    <p className="text-sm">{message.text}</p>
+                    {/* Un sens par ligne : le message d'accueil mélange les langues. */}
+                    <div className="text-sm break-words">
+                      {message.text.split("\n").map((line, i) => (
+                        <p key={i} dir={textDirection(line)} className="min-h-[1.25rem] text-start">
+                          {line}
+                        </p>
+                      ))}
+                    </div>
                     <p className="text-xs mt-2">
                       {message.timestamp.toLocaleTimeString([], {
                         hour: "2-digit",
@@ -473,21 +379,40 @@ const Client = () => {
                 </div>
               </div>
             ))}
+            {isSending && (
+              <p className="text-sm text-muted-foreground" role="status">
+                L'assistant écrit…
+              </p>
+            )}
             <div ref={chatEndRef} />
           </div>
         </ScrollArea>
 
         <div className="border-t border-border p-4">
           <div className="max-w-3xl mx-auto">
+            {error && (
+              <p role="alert" className="mb-2 text-sm text-red-600">
+                {error}
+              </p>
+            )}
             <Card className="p-4">
               <div className="flex items-end gap-3">
                 <Input
                   value={inputMessage}
                   onChange={(e) => setInputMessage(e.target.value)}
-                  onKeyPress={handleKeyPress}
-                  placeholder="Tapez votre message..."
+                  onKeyDown={handleKeyDown}
+                  maxLength={MAX_MESSAGE_LENGTH}
+                  aria-label="Votre message"
+                  dir={textDirection(inputMessage)}
+                  placeholder={
+                    currentConvId === null
+                      ? "Cliquez sur « Nouvelle commande » pour commencer"
+                      : isCommandeConfirmee
+                        ? "Commande confirmée"
+                        : "Tapez votre message..."
+                  }
                   className="flex-1 border-0 shadow-none focus-visible:ring-0 text-base"
-                  disabled={isCommandeConfirmee}
+                  disabled={isInputDisabled}
                 />
                 <Button
                   variant="ghost"
@@ -496,13 +421,15 @@ const Client = () => {
                   className={`h-11 w-11 ${
                     isRecording ? "bg-red-100 text-red-600 hover:bg-red-200" : "hover:bg-accent"
                   }`}
-                  disabled={isCommandeConfirmee}
+                  disabled={isInputDisabled}
+                  aria-label={isRecording ? "Arrêter l'enregistrement" : "Enregistrer un message vocal"}
                 >
                   {isRecording ? <MicOff className="w-5 h-5" /> : <Mic className="w-5 h-5" />}
                 </Button>
                 <Button
                   onClick={handleSendMessage}
-                  disabled={!inputMessage.trim() || isCommandeConfirmee}
+                  disabled={!inputMessage.trim() || isInputDisabled || isSending}
+                  aria-label="Envoyer"
                   className="h-11 px-4 bg-snack-red hover:bg-snack-red/90 text-white disabled:opacity-50"
                 >
                   <Send className="w-4 h-4" />
@@ -544,6 +471,8 @@ const Client = () => {
               <div className="space-y-2 text-sm text-muted-foreground">
                 <p>• Décrivez simplement ce que vous voulez</p>
                 <p>• Exemple : "Je voudrais un sandwich au poulet"</p>
+                <p>• Example: "Two large chicken tacos"</p>
+                <p dir="rtl">• مثال: "بغيت جوج طاكوس بالدجاج"</p>
                 <p>• L'assistant vous guidera étape par étape</p>
               </div>
             </div>
@@ -556,7 +485,7 @@ const Client = () => {
               <div className="space-y-2 text-sm text-muted-foreground">
                 <p>• Appuyez sur le micro pour enregistrer votre voix</p>
                 <p>• Parlez clairement votre commande</p>
-                <p>• Relâchez le micro pour envoyer la commande</p>
+                <p>• Appuyez à nouveau pour transcrire, puis envoyez</p>
               </div>
             </div>
           </div>
