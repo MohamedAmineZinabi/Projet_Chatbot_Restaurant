@@ -3,86 +3,85 @@ import { Card, CardContent, CardHeader, CardTitle } from "../components/ui/card"
 import { Button } from "../components/ui/button";
 import { Badge } from "../components/ui/badge";
 import { ChefHat, Clock, Check, Utensils, Users, Bell } from "lucide-react";
-import { API_URL, WS_URL } from '../config';
-
-interface Commande {
-  id: number;
-  nom: string;
-  type_viande: string;
-  legumes: string;
-  sauces: string;
-  taille: string;
-  table_numero: number;
-  created_at: string;
-}
+import { WS_URL } from '../config';
+import { api, errorMessage, getToken, type CommandeDto } from '../lib/api';
 
 const notificationSoundUrl = "/classic one second timer.mp3"; // Place ce fichier dans public/
 
 const Chef = () => {
-  const [commandes, setCommandes] = useState<Commande[]>([]);
+  const [commandes, setCommandes] = useState<CommandeDto[]>([]);
   const [loading, setLoading] = useState(true);
   const [processingIds, setProcessingIds] = useState<Set<number>>(new Set());
   const [notification, setNotification] = useState(false);
+  const [error, setError] = useState("");
   const audioRef = useRef<HTMLAudioElement | null>(null);
-  const ws = useRef<WebSocket | null>(null);
-
-  const token = localStorage.getItem("access_token");
-  const authHeaders = {
-    "Content-Type": "application/json",
-    Authorization: token ? `Bearer ${token}` : "",
-  };
 
   useEffect(() => {
-    fetchCommandes();
-    setLoading(false);
-    ws.current = new WebSocket(WS_URL);
-    ws.current.onmessage = (event) => {
-      const data = JSON.parse(event.data);
-      if (data.type === "new_commande") {
-        setCommandes(prev => [data.commande, ...prev]);
-        setNotification(true);
-        if (audioRef.current) {
-          audioRef.current.currentTime = 0;
-          audioRef.current.play();
+    let ws: WebSocket | null = null;
+    let retryTimer: number | undefined;
+    let retryDelay = 1000;
+    let stopped = false;
+
+    const fetchCommandes = async () => {
+      try {
+        const data = await api<CommandeDto[]>("/commandes");
+        if (!stopped) {
+          setCommandes(data);
+          setError("");
         }
+      } catch (err) {
+        if (!stopped) setError(errorMessage(err));
+      } finally {
+        if (!stopped) setLoading(false);
       }
     };
-    ws.current.onclose = () => {};
+
+    const connect = () => {
+      const token = getToken();
+      if (stopped || !token) return;
+      ws = new WebSocket(WS_URL);
+      ws.onopen = () => ws?.send(JSON.stringify({ token }));
+      ws.onmessage = (event) => {
+        const data = JSON.parse(event.data);
+        if (data.type === "ready") {
+          retryDelay = 1000;
+          // Rattrape les commandes arrivées pendant la déconnexion.
+          fetchCommandes();
+        } else if (data.type === "new_commande") {
+          const nouvelle: CommandeDto = data.commande;
+          setCommandes(prev => [...prev.filter(c => c.id !== nouvelle.id), nouvelle]);
+          setNotification(true);
+          if (audioRef.current) {
+            audioRef.current.currentTime = 0;
+            // Le navigateur peut bloquer le son avant la première interaction.
+            audioRef.current.play().catch(() => undefined);
+          }
+        }
+      };
+      ws.onclose = () => {
+        if (stopped) return;
+        retryTimer = window.setTimeout(connect, retryDelay);
+        retryDelay = Math.min(retryDelay * 2, 30000);
+      };
+    };
+
+    fetchCommandes();
+    connect();
     return () => {
-      ws.current?.close();
+      stopped = true;
+      window.clearTimeout(retryTimer);
+      ws?.close();
     };
   }, []);
 
-  const fetchCommandes = async () => {
-    try {
-      const res = await fetch(`${API_URL}/commandes`, {
-        headers: authHeaders,
-      });
-      if (res.ok) {
-        const data = await res.json();
-        setCommandes(data);
-      }
-    } catch (error) {
-      console.error("Erreur lors du chargement des commandes:", error);
-    } finally {
-      setLoading(false);
-    }
-  };
-
   const marquerCommandePrete = async (commandeId: number) => {
     setProcessingIds(prev => new Set(prev).add(commandeId));
-
     try {
-      const res = await fetch(`${API_URL}/commandes/${commandeId}`, {
-        method: "DELETE",
-        headers: authHeaders,
-      });
-
-      if (res.ok) {
-        setCommandes(prev => prev.filter(cmd => cmd.id !== commandeId));
-      }
-    } catch (error) {
-      console.error("Erreur lors de la suppression de la commande:", error);
+      await api(`/commandes/${commandeId}`, { method: "DELETE" });
+      setCommandes(prev => prev.filter(cmd => cmd.id !== commandeId));
+      setError("");
+    } catch (err) {
+      setError(errorMessage(err));
     } finally {
       setProcessingIds(prev => {
         const newSet = new Set(prev);
@@ -103,7 +102,7 @@ const Chef = () => {
     <div className="min-h-screen bg-gradient-to-br from-snack-yellow/5 via-snack-orange/5 to-snack-red/5">
       <audio ref={audioRef} src={notificationSoundUrl} preload="auto" />
       {notification && (
-        <div className="fixed top-4 right-4 bg-green-500 text-white px-4 py-2 rounded shadow-lg z-50 flex items-center gap-4">
+        <div className="fixed top-4 right-4 bg-green-500 text-white px-4 py-2 rounded shadow-lg z-[60] flex items-center gap-4">
           <span>Nouvelle commande reçue !</span>
           <button onClick={() => setNotification(false)} className="ml-4 underline">OK</button>
         </div>
@@ -126,6 +125,11 @@ const Chef = () => {
       </header>
 
       <div className="max-w-7xl mx-auto px-6 py-8">
+        {error && (
+          <p role="alert" className="mb-6 p-3 bg-red-50 border border-red-200 rounded-lg text-red-600 text-sm">
+            {error}
+          </p>
+        )}
         {/* Stats */}
         <div className="grid grid-cols-1 md:grid-cols-2 gap-6 mb-8">
           <Card className="bg-gradient-to-r from-blue-50 to-blue-100 border-blue-200 shadow-lg hover:shadow-xl transition-all duration-300 animate-fade-in">
@@ -202,7 +206,7 @@ const Chef = () => {
                       <div className="flex items-center justify-between">
                         <CardTitle className="text-lg font-bold text-gray-800 flex items-center gap-2">
                           <Utensils className="w-5 h-5 text-snack-orange" />
-                          {commande.nom}
+                          {commande.quantite} × {commande.nom}
                         </CardTitle>
                         <Badge
                           variant={isUrgent ? "destructive" : "secondary"}
@@ -228,13 +232,23 @@ const Chef = () => {
 
                       <div>
                         <span className="font-medium text-gray-700">Légumes:</span>
-                        <p className="text-gray-600 text-sm mt-1">{commande.legumes}</p>
+                        <p className="text-gray-600 text-sm mt-1">{commande.legumes ?? "Aucun"}</p>
                       </div>
 
                       <div>
                         <span className="font-medium text-gray-700">Sauces:</span>
-                        <p className="text-gray-600 text-sm mt-1">{commande.sauces}</p>
+                        <p className="text-gray-600 text-sm mt-1">{commande.sauces ?? "Aucune"}</p>
                       </div>
+
+                      {commande.note && (
+                        <p dir="auto" className="p-2 bg-yellow-50 border border-yellow-300 rounded text-sm font-medium text-yellow-900">
+                          {commande.note}
+                        </p>
+                      )}
+
+                      {commande.prix_total !== null && (
+                        <p className="text-sm font-medium text-gray-700">Total : {commande.prix_total} MAD</p>
+                      )}
 
                       <Button
                         onClick={() => marquerCommandePrete(commande.id)}

@@ -1,17 +1,21 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Card, CardContent, CardHeader, CardTitle } from "../components/ui/card";
 import { Button } from "../components/ui/button";
 import { ChefHat, User, LogOut } from "lucide-react";
+import { api, type UserDto } from "../lib/api";
 
 interface DashboardProps {
   handleLogout: () => void;
-  userEmail: string;
-  userName: string;
 }
 
-const Dashboard: React.FC<DashboardProps> = ({ handleLogout, userEmail, userName }) => {
+const Dashboard: React.FC<DashboardProps> = ({ handleLogout }) => {
   const navigate = useNavigate();
+  const [user, setUser] = useState<UserDto | null>(null);
+
+  useEffect(() => {
+    api<UserDto>("/me").then(setUser, () => setUser(null));
+  }, []);
 
   const onLogoutClick = () => {
     handleLogout();
@@ -35,8 +39,8 @@ const Dashboard: React.FC<DashboardProps> = ({ handleLogout, userEmail, userName
         {/* User info + Logout */}
         <div className="flex items-center gap-4">
           <div className="text-sm text-gray-700 text-right">
-            <div className="font-semibold text-gray-800">{userName}</div>
-            <div className="text-xs text-gray-600">{userEmail}</div>
+            <div className="font-semibold text-gray-800">{user?.name}</div>
+            <div className="text-xs text-gray-600">{user?.email}</div>
           </div>
           <Button
             onClick={onLogoutClick}
@@ -54,7 +58,7 @@ const Dashboard: React.FC<DashboardProps> = ({ handleLogout, userEmail, userName
       <main className="flex-1 flex flex-col items-center justify-center gap-8 p-6">
         <div className="text-center mb-8">
           <h1 className="text-4xl font-bold text-gray-800 mb-4">
-            Bienvenue, {userName.split(' ')[0]} !
+            Bienvenue{user && `, ${user.name.split(' ')[0]}`} !
           </h1>
           <p className="text-xl text-gray-600">Choisissez votre mode d'utilisation</p>
         </div>

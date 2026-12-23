@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { BrowserRouter as Router, Routes, Route, Navigate } from 'react-router-dom';
 import Login from './pages/Login';
 import Signup from './pages/Signup';
@@ -6,16 +6,24 @@ import Dashboard from './pages/Dashboard';
 import Home from './pages/Home';
 import Client from './pages/Client';
 import Chef from './pages/Chef';
+import { SESSION_EXPIRED_EVENT, clearToken, getToken } from './lib/api';
 
 const App: React.FC = () => {
-  // Initialiser l'état d'authentification en vérifiant la présence d'un token.
-  const [isAuthenticated, setIsAuthenticated] = useState(!!localStorage.getItem('token'));
+  const [isAuthenticated, setIsAuthenticated] = useState(() => !!getToken());
 
-  // Centraliser la logique de déconnexion.
+  useEffect(() => {
+    const onExpired = () => setIsAuthenticated(false);
+    window.addEventListener(SESSION_EXPIRED_EVENT, onExpired);
+    return () => window.removeEventListener(SESSION_EXPIRED_EVENT, onExpired);
+  }, []);
+
   const handleLogout = () => {
-    localStorage.removeItem('token');
+    clearToken();
     setIsAuthenticated(false);
   };
+
+  const guarded = (page: React.ReactElement) =>
+    isAuthenticated ? page : <Navigate to="/login" replace />;
 
   return (
     <Router>
@@ -23,12 +31,10 @@ const App: React.FC = () => {
         <Route path="/" element={<Home isAuthenticated={isAuthenticated} />} />
         <Route path="/login" element={<Login setIsAuthenticated={setIsAuthenticated} />} />
         <Route path="/signup" element={<Signup />} />
-        <Route path="/client" element={<Client />} />
-        <Route path="/chef" element={<Chef />} />
-        <Route
-          path="/dashboard"
-          element={isAuthenticated ? <Dashboard handleLogout={handleLogout} userEmail={''} userName={''} /> : <Navigate to="/login" />}
-        />
+        <Route path="/client" element={guarded(<Client />)} />
+        <Route path="/chef" element={guarded(<Chef />)} />
+        <Route path="/dashboard" element={guarded(<Dashboard handleLogout={handleLogout} />)} />
+        <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>
     </Router>
   );

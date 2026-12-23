@@ -1,18 +1,11 @@
-# Dockerfile.dev
-FROM node:18-alpine
-
+FROM node:22-alpine AS build
 WORKDIR /app
-
-# Copier les fichiers de dépendances
-COPY package*.json ./
-
-# Installer les dépendances
-RUN npm install
-
-# Copier tout le reste
+COPY package.json package-lock.json ./
+RUN npm ci --no-fund
 COPY . .
+RUN npm run build
 
-# Exposer le port Vite
-EXPOSE 5173
-
-CMD ["npm", "run", "dev"]
+FROM nginxinc/nginx-unprivileged:stable-alpine
+COPY nginx.conf /etc/nginx/conf.d/default.conf
+COPY --from=build /app/dist /usr/share/nginx/html
+EXPOSE 8080

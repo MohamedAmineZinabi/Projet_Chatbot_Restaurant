@@ -5,7 +5,7 @@ import { Label } from "../components/ui/label";
 import { Card, CardContent, CardHeader } from "../components/ui/card";
 import { ChefHat, Utensils, Cookie, User } from "lucide-react";
 import { Link, useNavigate } from "react-router-dom";
-import { API_URL } from '../config';
+import { api, errorMessage } from '../lib/api';
 
 const Signup = () => {
   const [email, setEmail] = useState('');
@@ -17,24 +17,13 @@ const Signup = () => {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    setError('');
     try {
-      const response = await fetch(`${API_URL}/signup`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ email, password, name }),
-      });
-
-      if (response.ok) {
-        setSuccess(true);
-        setTimeout(() => navigate('/login'), 2000);
-      } else {
-        const data = await response.json();
-        setError(data.detail || "Erreur lors de l'inscription");
-      }
+      await api('/signup', { method: 'POST', body: { email, password, name } });
+      setSuccess(true);
+      setTimeout(() => navigate('/login'), 2000);
     } catch (err) {
-      setError('Une erreur est survenue');
+      setError(errorMessage(err));
     }
   };
 
@@ -135,7 +124,10 @@ const Signup = () => {
                   onChange={(e) => setPassword(e.target.value)}
                   required
                   className="h-12 border-gray-200 focus:border-snack-orange focus:ring-snack-orange/20"
-                  placeholder="Créez un mot de passe sécurisé"
+                  minLength={8}
+                  maxLength={72}
+                  autoComplete="new-password"
+                  placeholder="8 caractères minimum"
                 />
               </div>
 
