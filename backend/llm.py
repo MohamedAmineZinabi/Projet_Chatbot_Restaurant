@@ -1,4 +1,4 @@
-"""Client Groq : délais, reprises avec backoff exponentiel et modèle de secours."""
+"""Clients Gemini et Groq : délais, reprises et modèles de secours."""
 
 import logging
 import random
@@ -8,6 +8,7 @@ from functools import lru_cache
 from typing import Any
 
 import groq
+import httpx
 from pydantic import ValidationError
 
 from config import get_settings
@@ -20,7 +21,7 @@ logger = logging.getLogger(__name__)
 MAX_WAIT_SECONDS = 8.0
 
 # Une seule requête par message : elle reformule la question pour la recherche ET extrait la
-# commande. Le palier gratuit (100 requêtes/jour, 8 000 jetons/minute) n'en permet pas deux.
+# commande, pour ménager les quotas gratuits.
 SYSTEM_PROMPT = """\
 You analyse the LAST customer message of a snack bar chat and fill a JSON object. \
 You never answer the customer. Customers write French, English, Arabic or Moroccan Darija \
@@ -129,6 +130,55 @@ def _call[T](operation: Callable[[], T], model: str) -> T:
     raise LLMUnavailable("L'assistant ne répond pas. Merci de réessayer dans un instant.")
 
 
+@lru_cache
+def _gemini_client() -> httpx.Client:
+    s = get_settings()
+    return httpx.Client(
+        base_url="https://generativelanguage.googleapis.com/v1beta/models/",
+        # Dans un en-tête et non dans l'URL, pour ne jamais apparaître dans un journal.
+        headers={"x-goog-api-key": s.gemini_api_key.get_secret_value()},
+        timeout=s.gemini_timeout_seconds,
+    )
+
+
+def _extract_gemini(
+    model: str, messages: list[dict[str, str]], schema: dict[str, Any]
+) -> Extraction:
+    """Un seul essai : en cas d'échec, le modèle suivant répond plus vite qu'une attente."""
+    system, user = (m["content"] for m in messages)
+    config: dict[str, Any] = {
+        "temperature": 0,
+        "maxOutputTokens": 2000,
+        "responseMimeType": "application/json",
+        "responseJsonSchema": schema,
+    }
+    if not model.startswith("gemini-2"):
+        config["thinkingConfig"] = {"thinkingLevel": "low"}
+    body = {
+        "systemInstruction": {"parts": [{"text": system}]},
+        "contents": [{"role": "user", "parts": [{"text": user}]}],
+        "generationConfig": config,
+    }
+    try:
+        response = _gemini_client().post(f"/{model}:generateContent", json=body)
+        response.raise_for_status()
+        data = response.json()
+        parts = data["candidates"][0]["content"]["parts"]
+        text = "".join(p.get("text", "") for p in parts if not p.get("thought"))
+        extraction = Extraction.model_validate_json(text)
+    except httpx.HTTPStatusError as exc:
+        error = f"http_{exc.response.status_code}"
+    except (httpx.HTTPError, ValueError, LookupError) as exc:  # réseau, JSON invalide ou vide
+        error = type(exc).__name__
+    else:
+        tokens = data.get("usageMetadata", {}).get("totalTokenCount")
+        logger.info("llm_completed", extra={"model": model, "tokens": tokens})
+        return extraction
+    logger.warning("llm_failed", extra={"model": model, "error": error})
+    failure = _QuotaExhausted if error == "http_429" else LLMUnavailable
+    raise failure("L'assistant ne répond pas. Merci de réessayer dans un instant.", retry_after=5)
+
+
 def _extract_with(model: str, messages: list[dict[str, str]], schema: dict[str, Any]) -> Extraction:
     params: dict[str, Any] = {}
     if model.startswith("openai/gpt-oss"):
@@ -187,6 +237,29 @@ def extract(menu: Menu, state: State, history: list[tuple[bool, str]], message: 
         },
     ]
     schema = extraction_schema(menu)
+    unstable = []
+    for model in s.gemini_model_list:
+        try:
+            return _extract_gemini(model, messages, schema)
+        except _QuotaExhausted:
+            continue
+        except LLMUnavailable:
+            unstable.append(model)
+    try:
+        return _extract_groq(messages, schema)
+    except LLMUnavailable as exc:
+        error = exc
+    # Les pannes de Gemini durent souvent quelques secondes : dernier essai avant d'abandonner.
+    for model in unstable:
+        try:
+            return _extract_gemini(model, messages, schema)
+        except LLMUnavailable as exc:
+            error = exc
+    raise error
+
+
+def _extract_groq(messages: list[dict[str, str]], schema: dict[str, Any]) -> Extraction:
+    s = get_settings()
     try:
         return _extract_with(s.groq_model, messages, schema)
     except _QuotaExhausted:

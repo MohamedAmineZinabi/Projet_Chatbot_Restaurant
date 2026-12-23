@@ -78,6 +78,11 @@ NOTHING = _group(
     "sans aucun aucune rien pas non ni nature no not none nothing without plain dont nope "
     "بدون بلا لا والو ماشي بغيتش bla walo walou"
 )
+# Mots sans effet sur le sens d'une réponse courte (« grand s'il vous plaît »).
+FILLER = _group(
+    "et and avec with la le les de du des the svp plait vous il please merci thanks je veux "
+    "voudrais want would like taille size viande meat من فضلك عافاك شكرا مع بغيت الحجم 3afak bghit"
+)
 _UNGARNISHED = _group("nature plain")
 PLAIN = _group("nature plain rien nothing والو walo walou")
 EVERYTHING = _group("tout tous toute toutes complet all everything كل كلشي جميع kolchi")
@@ -106,6 +111,10 @@ NOT_IN_MENU = _group(
     "epice epicee epices piquant piquante spicy halal hallal vegan gluten calorie calories "
     "allergene allergenes allergen allergens horaire horaires livraison livrez delivery deliver "
     "حار حارة حلال سعرات غلوتين توصيل التوصيل 7arr"
+)
+PRICE = _group(
+    "prix tarif tarifs combien coute coutent cher price prices cost costs much "
+    "سعر سعره سعرها أسعار ثمن الثمن ثمنه بكم كم شحال بشحال chhal ch7al taman tamane"
 )
 _TABLE = _group("table طاولة طابلة طبلة tabla")
 _NOT_CARROT = _group("carte cartes")
@@ -167,6 +176,14 @@ def _number(word: str) -> int | None:
     return next((_NUMBERS[f] for f in _forms(word) if f in _NUMBERS), None)
 
 
+def is_number(word: str) -> bool:
+    return _number(word) is not None
+
+
+def is_table_word(word: str) -> bool:
+    return contains_any([word], _TABLE)
+
+
 def split_numbers(words: list[str]) -> tuple[int | None, list[int]]:
     """(numéro suivant le mot « table », autres nombres du message)."""
     numbers = [n for w in words if (n := _number(w)) is not None]
@@ -190,6 +207,9 @@ _DARIJA = _group(
     "bghit bghina chhal ch7al dyal dyali wach wash kayn kayna 3afak afak wakha jouj 7ayed hayed "
     "zid zidni chno chnou achno hadchi daba bzaf walo walou makaynch mabghitch n2akked 3tini "
     "labas slm matisha maticha bsla lbsla khizo khizzou djaj djej sghir sghira kbir kbira bla"
+)
+_STANDARD_ARABIC = _group(
+    "كم سعر سعره سعرها أريد اريد نريد هل ماذا ما هي أضف اضف لدي لديكم أيضا بدون ليس الذي يمكنني"
 )
 _SHORT: dict[Lang, frozenset[str]] = {
     "en": _group("yes no none hello hi thanks confirm small large medium chicken tuna please"),
@@ -219,6 +239,8 @@ def detect_language(message: str, words: list[str], proposed: str, current: Lang
         return "ary"
     letters = [w for w in words if not w.isdecimal()]
     if has_arabic(message):
+        if contains_any(words, _STANDARD_ARABIC):
+            return "ar"
         # « دجاج » s'écrit pareil en arabe et en darija.
         stays = current == "ary" and len(letters) <= 2
         return "ary" if stays or proposed == "ary" else "ar"

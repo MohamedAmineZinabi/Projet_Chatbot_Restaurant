@@ -27,6 +27,8 @@ services:
     restart: unless-stopped
     # Le schéma est créé ou migré par le backend au démarrage.
     environment: &backend-env
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_MODELS: ${GEMINI_MODELS:-gemini-3.5-flash-lite,gemini-3.1-flash-lite}
       GROQ_API_KEY: ${GROQ_API_KEY:?à définir dans .env}
       GROQ_MODEL: ${GROQ_MODEL:-openai/gpt-oss-120b}
       GROQ_FALLBACK_MODEL: ${GROQ_FALLBACK_MODEL-openai/gpt-oss-20b}

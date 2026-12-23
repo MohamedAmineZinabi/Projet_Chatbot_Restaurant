@@ -13,7 +13,8 @@ changer de langue à tout moment. Le bot répond dans la langue du dernier messa
 
 Le modèle de langage ne rédige aucune réponse, il ne peut donc pas inventer un plat ou un prix :
 
-1. **Analyse** : une seule requête au LLM reformule le message en question autonome et en extrait un
+1. **Analyse** : une réponse courte (« grand », « aucune », « 5 ») est comprise sans IA. Sinon, une
+   seule requête au LLM reformule le message en question autonome et en extrait un
    objet JSON strict (intention, articles, table, allergies...).
 2. **Vérification** : le code n'accepte une valeur que si elle figure au menu **et** dans le message
    du client, ou si elle renvoie au dernier plat évoqué (« j'en veux deux »).
@@ -34,10 +35,11 @@ Pour qu'il puisse répondre, il faut ajouter ces données et le code qui les aff
 
 ## Démarrage
 
-Prérequis : Docker Desktop et une clé [Groq](https://console.groq.com/keys) gratuite.
+Prérequis : Docker Desktop, une clé [Gemini](https://aistudio.google.com/apikey) et une clé
+[Groq](https://console.groq.com/keys), toutes deux gratuites.
 
 1. Copier `.env.example` en `.env`.
-2. Remplir `GROQ_API_KEY`, `SECRET_KEY`, `DB_PASSWORD` et `MYSQL_ROOT_PASSWORD`
+2. Remplir `GEMINI_API_KEY`, `GROQ_API_KEY`, `SECRET_KEY`, `DB_PASSWORD` et `MYSQL_ROOT_PASSWORD`
    (la commande pour générer une valeur aléatoire est dans le fichier).
 3. Lancer :
 
@@ -90,7 +92,7 @@ npm audit
 ```
 
 Le test de bout en bout mène de vraies conversations avec le backend en marche : quatre langues,
-changement de langue, références, pièges. Il consomme environ 45 requêtes Groq :
+changement de langue, références, pièges. Il consomme environ 30 requêtes au LLM :
 
 ```
 docker compose --profile test run --rm tests python tests/e2e.py
@@ -104,13 +106,16 @@ Toutes les variables sont décrites dans [.env.example](.env.example). Les princ
 
 | Variable              | Rôle                                                                |
 | --------------------- | ------------------------------------------------------------------- |
-| `GROQ_MODEL`          | Modèle de chat. Liste : `GET https://api.groq.com/openai/v1/models` |
+| `GEMINI_MODELS`       | Modèles de chat Gemini, essayés dans l'ordre                        |
+| `GROQ_MODEL`          | Modèle utilisé si Gemini ne répond pas                              |
 | `GROQ_FALLBACK_MODEL` | Modèle utilisé quand le quota du premier est épuisé                 |
 | `ALLOWED_ORIGINS`     | Origines autorisées (CORS et WebSocket), `*` est refusé             |
 | `SESSION_TTL_HOURS`   | Durée de vie d'une conversation sans commande (72 h par défaut)      |
 | `ENABLE_DOCS`         | `true` pour exposer `/docs` en développement                        |
 
-Le palier gratuit de Groq autorise environ 100 requêtes par jour et par modèle. Les limites de
+Les quotas gratuits varient selon le compte : voir Google AI Studio et la console Groq. Sur le palier
+gratuit de Gemini, Google peut utiliser les messages pour améliorer ses produits : préférer le palier
+payant avec de vrais clients. Les limites de
 débit se règlent dans [backend/config.py](backend/config.py). Elles sont gardées en mémoire : le
 backend doit tourner avec un seul worker, ou utiliser un stockage partagé comme Redis.
 

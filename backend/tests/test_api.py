@@ -289,3 +289,21 @@ def test_expired_sessions_are_deleted_but_orders_kept(client, make_user, fake_ll
     left = {c["session_id"] for c in client.get("/api/conversations", headers=auth).json()}
     assert left == {active, done}
     assert len(client.get("/api/commandes", headers=auth).json()) == 1
+
+
+def test_short_answers_do_not_call_the_llm(client, make_user, monkeypatch):
+    auth = make_user()
+    conv = new_conversation(client, auth)
+    partial = EXTRACTION.model_copy(deep=True)
+    partial.items[0].sauces = None
+    partial.table = None
+    monkeypatch.setattr(llm, "extract", lambda *_: partial)
+    say(client, auth, conv, "2 tacos moyens au poulet, tomate")
+
+    def unexpected(*_):
+        raise AssertionError("appel au LLM inutile")
+
+    monkeypatch.setattr(llm, "extract", unexpected)
+    assert "table" in say(client, auth, conv, "ketchup").json()["response"]
+    assert "Total : 70 MAD" in say(client, auth, conv, "4").json()["response"]
+    assert len(say(client, auth, conv, "je confirme").json()["commandes"]) == 1

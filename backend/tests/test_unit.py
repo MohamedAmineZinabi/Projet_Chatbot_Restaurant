@@ -7,7 +7,7 @@ import groq
 import httpx
 import pytest
 from fastapi import HTTPException
-from pydantic import ValidationError
+from pydantic import SecretStr, ValidationError
 
 import llm
 from config import Settings
@@ -22,6 +22,7 @@ from ordering import (
     menu_message,
     next_step,
     respond,
+    simple_answer,
 )
 from rag import MenuRetriever, load_menu
 from replies import TEXTS
@@ -63,7 +64,7 @@ def test_one_message_order_is_summarised_with_total():
     assert is_complete(state)
     assert state.items == [Item(**item)]
     assert "= 90 MAD" in reply
-    assert "Total : 90 MAD" in reply
+    assert reply.count("90") == 2  # article et total
     assert "je confirme" in reply
 
 
@@ -203,6 +204,67 @@ def test_the_only_item_can_be_removed():
     assert talk(FULL, ext(items=[]), "enlève le tacos")[0].items == []
 
 
+EMPTY = Item(plat="Tacos", quantite=2)
+WITH_MEAT = EMPTY.model_copy(update={"viande": "poulet"})
+SIZED = WITH_MEAT.model_copy(update={"taille": "grand"})
+NO_SAUCE_YET = SIZED.model_copy(update={"legumes": []})
+NO_TABLE = NO_SAUCE_YET.model_copy(update={"sauces": []})
+
+
+@pytest.mark.parametrize(
+    ("item", "message", "field", "value"),
+    [
+        (EMPTY, "poulet", "viande", "poulet"),
+        (EMPTY, "viande hachée", "viande", "viande hachee"),
+        (EMPTY, "بالكفتة", "viande", "viande hachee"),
+        (WITH_MEAT, "grand s'il vous plaît", "taille", "grand"),
+        (WITH_MEAT, "large please", "taille", "grand"),
+        (WITH_MEAT, "كبير", "taille", "grand"),
+        (SIZED, "tomate et oignon", "legumes", ["tomate", "oignon"]),
+        (SIZED, "matisha o bsla", "legumes", ["tomate", "oignon"]),
+        (SIZED, "none", "legumes", []),
+        (NO_SAUCE_YET, "bla sauce", "sauces", []),
+        (NO_SAUCE_YET, "aucune", "sauces", []),
+        (NO_SAUCE_YET, "biggy", "sauces", ["biggy"]),
+    ],
+)
+def test_short_answers_need_no_llm(item, message, field, value):
+    state = State(items=[item])
+    extraction = simple_answer(state, message, MENU)
+    assert extraction is not None
+    new, _ = talk(state, extraction, message)
+    assert new.items == [item.model_copy(update={field: value})]
+
+
+@pytest.mark.parametrize("message", ["4", "table 4", "طابلة 4", "ربعة"])
+def test_table_answer_needs_no_llm(message):
+    state = State(items=[NO_TABLE])
+    new, reply = talk(state, simple_answer(state, message, MENU), message)
+    assert (new.table, new.items) == (4, [NO_TABLE])
+    assert reply.count("90") == 2  # article et total
+
+
+@pytest.mark.parametrize(
+    ("item", "message"),
+    [
+        (EMPTY, "poulet ou viande"),
+        (EMPTY, "c'est épicé le poulet ?"),
+        (WITH_MEAT, "grand et une pizza"),
+        (WITH_MEAT, "petit grand"),
+        (WITH_MEAT, "c'est combien le grand ?"),
+        (SIZED, "tomate sans oignon"),
+        (SIZED, "aucune sauce"),
+        (SIZED, "je suis allergique à la tomate"),
+        (NO_SAUCE_YET, "biggy et un sandwich"),
+        (NO_TABLE, "4 tacos"),
+        (NO_TABLE, "table 4 ou 5"),
+        (NO_TABLE, "annule"),
+    ],
+)
+def test_anything_ambiguous_goes_to_the_llm(item, message):
+    assert simple_answer(State(items=[item]), message, MENU) is None
+
+
 def test_reference_to_the_dish_just_discussed():
     asked, reply = talk(
         State(), ask("price", about={"plat": "Tacos", "viande": "poulet", "taille": None}),
@@ -284,11 +346,19 @@ def test_the_dish_named_by_the_customer_wins_over_the_llm():
     )
     assert "thon" in reply
     assert state.focus.plat == "Sandwich"
+    _, reply = talk(start, ask("price", about=wrong), "quelles viandes pour le sandwich ?")
+    assert "thon" in reply
     _, reply = talk(start, ask("price", about=wrong), "chhal taman dyal sandwich?")
     assert "20 درهم" in reply
     _, reply = talk(start, ask("price", about=wrong), "prix du tacos et du sandwich ?")
     assert "45 MAD" in reply
     assert "20 MAD" in reply
+
+
+def test_a_message_naming_a_dish_is_never_off_topic():
+    _, reply = talk(State(), ext(intent="other"), "Quelles viandes pour le sandwich ?")
+    assert "thon" in reply
+    assert "uniquement vous aider" not in reply
 
 
 def test_question_never_changes_the_order():
@@ -316,6 +386,8 @@ def test_cancel_and_off_topic():
         ("بغيت طاكوس بالدجاج", "ar", "fr", "ary"),
         ("bghit tacos djaj", "fr", "fr", "ary"),
         ("دجاج", "ar", "ary", "ary"),
+        ("كم سعره؟", "ary", "fr", "ar"),
+        ("شحال الثمن؟", "ar", "fr", "ary"),
         ("bla sauce", "ar", "ary", "ary"),
         ("matisha o bsla", "fr", "ary", "ary"),
         ("tomato and carrot", "fr", "en", "en"),
@@ -561,3 +633,67 @@ def test_invalid_json_is_retried_then_reported(run):
     result, models, _ = run("", "not json", '{"plat": "Tacos"}')
     assert isinstance(result, llm.LLMUnavailable)
     assert len(models) == 3
+
+
+# --- Gemini ---
+
+
+@pytest.fixture
+def gemini(monkeypatch, run):
+    """Rejoue des réponses HTTP de Gemini, puis laisse la main au faux Groq."""
+
+    def _gemini(*replies, groq_outcomes=()):
+        calls, replies = [], list(replies)
+
+        def handler(request):
+            calls.append(request)
+            reply = replies.pop(0)
+            if isinstance(reply, Exception):
+                raise reply
+            if isinstance(reply, int):
+                return httpx.Response(reply, json={"error": {"message": "boom"}})
+            parts = [{"text": "réflexion", "thought": True}, {"text": reply}]
+            return httpx.Response(200, json={"candidates": [{"content": {"parts": parts}}]})
+
+        client = httpx.Client(transport=httpx.MockTransport(handler), base_url="https://g.test/")
+        monkeypatch.setattr(llm, "_gemini_client", lambda: client)
+        monkeypatch.setattr(llm.get_settings(), "gemini_api_key", SecretStr("test-only"))
+        result, groq_models, _ = run(*groq_outcomes)
+        return result, [c.url.path for c in calls], groq_models
+
+    return _gemini
+
+
+def test_gemini_answers_first(gemini):
+    result, paths, groq_models = gemini(JSON)
+    assert result == GOOD
+    assert paths == ["/gemini-3.5-flash-lite:generateContent"]
+    assert groq_models == []
+
+
+@pytest.mark.parametrize(
+    "failure", [429, 503, 400, "not json", "", httpx.ConnectTimeout("boom")], ids=str
+)
+def test_gemini_failure_uses_next_model_then_groq(gemini, failure):
+    result, paths, groq_models = gemini(failure, JSON)
+    assert result == GOOD
+    assert (len(paths), groq_models) == (2, [])
+    result, paths, groq_models = gemini(failure, failure, groq_outcomes=[JSON])
+    assert result == GOOD
+    assert (len(paths), len(groq_models)) == (2, 1)
+
+
+def test_everything_down_gives_clean_error(gemini):
+    quota = _status_error(groq.RateLimitError, 429, {"retry-after": "900"})
+    result, _, _ = gemini(429, 429, groq_outcomes=[quota, quota])
+    assert isinstance(result, llm.LLMUnavailable)
+    assert "boom" not in result.message
+
+
+def test_gemini_is_retried_when_groq_has_no_quota(gemini):
+    quota = _status_error(groq.RateLimitError, 429, {"retry-after": "900"})
+    result, paths, _ = gemini(503, 429, JSON, groq_outcomes=[quota, quota])
+    assert result == GOOD
+    assert len(paths) == 3
+    result, _, _ = gemini(503, 503, 503, 503, groq_outcomes=[quota, quota])
+    assert result.retry_after == 5

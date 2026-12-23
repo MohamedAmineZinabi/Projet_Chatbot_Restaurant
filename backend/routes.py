@@ -53,6 +53,7 @@ from ordering import (
     reply_language,
     respond,
     saved_message,
+    simple_answer,
 )
 from replies import TEXTS
 from security import RateLimiter, clean_user_text, looks_like_injection
@@ -296,6 +297,10 @@ def chat(
                 reply = f"{TEXTS[state.lang][key]}\n\n{next_step(state, menu)}"
             _save_exchange(cursor, conversation_id, text, reply, state)
             return ChatResponse(response=reply, commandes=commandes)
+        if simple := simple_answer(state, text, menu):
+            state, reply = respond(state, simple, text, menu, retriever.search)
+            _save_exchange(cursor, conversation_id, text, reply, state)
+            return ChatResponse(response=reply)
         history = _history(cursor, conversation_id)
 
     # Aucune connexion MySQL n'est retenue pendant l'appel au LLM.
