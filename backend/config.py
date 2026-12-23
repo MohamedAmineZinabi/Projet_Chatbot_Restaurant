@@ -16,7 +16,12 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
-    # Groq
+    # Gemini : modèles essayés dans l'ordre, avant Groq. Chacun a son propre quota gratuit.
+    gemini_api_key: SecretStr = SecretStr("")
+    gemini_models: str = "gemini-3.5-flash-lite,gemini-3.1-flash-lite"
+    gemini_timeout_seconds: float = Field(default=6, gt=0, le=120)
+
+    # Groq : secours du chat, et transcription vocale
     groq_api_key: SecretStr = SecretStr("")
     groq_model: str = "openai/gpt-oss-120b"
     # Utilisé quand le quota du modèle principal est épuisé (quota distinct chez Groq).
@@ -41,10 +46,10 @@ class Settings(BaseSettings):
     enable_docs: bool = False
     log_level: str = "INFO"
 
-    # Limites (le palier gratuit Groq est d'environ 100 requêtes/jour par modèle)
+    # Limites
     chat_rate_per_minute: int = Field(default=10, gt=0)
     global_llm_rate_per_minute: int = Field(default=20, gt=0)
-    global_llm_rate_per_day: int = Field(default=180, gt=0)
+    global_llm_rate_per_day: int = Field(default=1000, gt=0)
     transcribe_rate_per_minute: int = Field(default=5, gt=0)
     auth_rate_per_minute: int = Field(default=10, gt=0)
     max_audio_bytes: int = Field(default=10 * 1024 * 1024, gt=0)
@@ -63,6 +68,12 @@ class Settings(BaseSettings):
         if len(value.get_secret_value()) < 32:
             raise ValueError("SECRET_KEY doit contenir au moins 32 caractères aléatoires")
         return value
+
+    @property
+    def gemini_model_list(self) -> list[str]:
+        if not self.gemini_api_key.get_secret_value():
+            return []
+        return [m.strip() for m in self.gemini_models.split(",") if m.strip()]
 
     @property
     def cors_origins(self) -> list[str]:

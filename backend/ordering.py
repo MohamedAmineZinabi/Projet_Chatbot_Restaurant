@@ -16,15 +16,19 @@ from security import fold
 from vocabulary import (
     EVERYTHING,
     FIELD_WORDS,
+    FILLER,
     NOT_IN_MENU,
     NOTHING,
     PLAIN,
+    PRICE,
     PROMO,
     REMOVAL,
     REMOVE_ITEM,
     Lang,
     contains_any,
     detect_language,
+    is_number,
+    is_table_word,
     label,
     mentions,
     refuses,
@@ -535,7 +539,8 @@ def _answer(
 
     if not_in_menu:
         return [text["no_info"], *(_composition(d, lang) for d in dishes)]
-    if extraction.topic == "price":
+    # Sans mot de prix (« quelles viandes ? »), la fiche complète répond dans tous les cas.
+    if extraction.topic == "price" and contains_any(words, PRICE):
         size = next((t for t in _options(menu, "taille") if mentions(words, t)), None)
         return ["\n".join(_price_line(d, lang, size or state.focus.taille) for d in dishes)]
 
@@ -560,6 +565,61 @@ def _answer(
 # --- Tour de conversation ------------------------------------------------------------------------
 
 
+def simple_answer(state: State, message: str, menu: Menu) -> Extraction | None:
+    """Comprend sans LLM une réponse courte à la question posée : « grand », « aucune », « 5 ».
+
+    Au moindre mot inconnu, renvoie None et laisse le LLM analyser le message.
+    """
+    missing = _missing(state)
+    if missing is None or not state.items:
+        return None
+    index, field = missing
+    words = [w for w in tokenize(message) if not contains_any([w], FILLER)]
+    if not words:
+        return None
+
+    items = [item.model_copy() for item in state.items]
+    table = None
+    if field == "table":
+        numbers = [w for w in words if is_number(w)]
+        if len(numbers) != 1 or not all(is_number(w) or is_table_word(w) for w in words):
+            return None
+        after, others = split_numbers(words)
+        table = after if after is not None else others[0]
+    elif field == "plat":
+        return None
+    else:
+        options = _options(menu, OPTION_KEYS[field])
+        cited = [o for o in options if mentions(words, o)]
+        value: Any
+        if cited and all(any(mentions([w], o) for o in cited) for w in words):
+            value = cited
+        elif field not in FIELD_WORDS:
+            return None
+        elif all(contains_any([w], NOTHING | FIELD_WORDS[field]) for w in words) and contains_any(
+            words, NOTHING
+        ):
+            value = []
+        else:
+            return None
+        if field not in FIELD_WORDS:
+            if len(cited) != 1:
+                return None
+            value = cited[0]
+        setattr(items[index], field, value)
+    return Extraction(
+        language="other",
+        intent="order",
+        topic="none",
+        search_query="",
+        about=Focus(),
+        items=items,
+        table=table,
+        unavailable=[],
+        allergies=[],
+    )
+
+
 def respond(
     state: State, extraction: Extraction, message: str, menu: Menu, search: Search
 ) -> tuple[State, str]:
@@ -570,6 +630,10 @@ def respond(
     if extraction.intent == "cancel":
         new = State(lang=lang, allergies=state.allergies)
         return new, f"{text['cancelled']}\n\n{next_step(new, menu)}"
+
+    if extraction.intent == "other" and any(mentions(words, n) for n in _names(menu)):
+        # Un message qui cite un plat du menu n'est jamais hors sujet.
+        extraction = extraction.model_copy(update={"intent": "question", "topic": "composition"})
 
     before = state.model_copy(update={"lang": lang}, deep=True)
     new = before.model_copy(deep=True)

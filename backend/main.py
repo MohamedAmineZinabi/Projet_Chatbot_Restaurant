@@ -52,7 +52,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     )
     logger.info(
         "startup_complete",
-        extra={"model": settings.groq_model, "vector_store": app.state.retriever.ready},
+        extra={
+            "models": [*settings.gemini_model_list, settings.groq_model],
+            "vector_store": app.state.retriever.ready,
+        },
     )
     cleaner = asyncio.create_task(clean_sessions())
     yield
@@ -134,7 +137,7 @@ async def database_error(_: Request, exc: mysql.connector.Error) -> JSONResponse
 @app.get("/health")
 def health(request: Request, response: Response) -> Health:
     database = database_ready()
-    llm_configured = bool(settings.groq_api_key.get_secret_value())
+    llm_configured = bool(settings.gemini_model_list or settings.groq_api_key.get_secret_value())
     ready = database and llm_configured
     if not ready:
         response.status_code = 503

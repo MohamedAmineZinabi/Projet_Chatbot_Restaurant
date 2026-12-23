@@ -1,9 +1,9 @@
-"""Vérification de bout en bout sur le backend en marche, avec le vrai Groq.
+"""Vérification de bout en bout sur le backend en marche, avec le vrai LLM.
 
     docker compose --profile test run --rm tests python tests/e2e.py [scénario...]
 
-Un passage complet consomme environ 45 requêtes Groq (palier gratuit : 100 par jour et par
-modèle). Le script attend quand une limite de débit est atteinte.
+Un passage complet consomme environ 30 requêtes au LLM. Le script attend
+quand une limite de débit est atteinte.
 """
 
 import os
